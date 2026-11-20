@@ -1,6 +1,5 @@
 using Gallop;
 using MathNet.Numerics.Distributions;
-using Newtonsoft.Json;
 using System.Collections.Frozen;
 using System.Collections.Immutable;
 
@@ -96,7 +95,7 @@ namespace EventLoggerPlugin
     }
 
     /// <summary>一条连续事件记录。</summary>
-    sealed class CardEventLogEvent
+    public sealed class CardEventLogEvent
     {
         public int turn = -1;        // 回合数（1-based）
         public int eventType = 0;    // 事件类型 4-系统，5-马娘，8-支援卡
@@ -107,21 +106,18 @@ namespace EventLoggerPlugin
         public bool isFinished = false;
     }
 
-    /// <summary>一局连续事件记录（按 single_mode_chara_id 分组）。</summary>
-    sealed class CardEventLogRun
+    /// <summary>
+    /// 一局连续事件记录（按 single_mode_chara_id 分组）。内存态：不再自行落盘，
+    /// 由 SendGameStatusPlugin 打包时按局写入局包 game{id}_events.json。
+    /// </summary>
+    public sealed class CardEventLogRun
     {
+        public int schemaVersion = 1;
         public int runId = -1;        // single_mode_chara_id
         public int scenarioId = 0;    // 剧本ID
         public bool finished = false; // 是否养完（由 single_mode/finish 标记）
         public int finishedTurn = -1; // 养完时的回合
         public List<CardEventLogEvent> events = [];
-    }
-
-    /// <summary>card_event.json 顶层结构。</summary>
-    sealed class CardEventLogFile
-    {
-        public int schemaVersion = 2;
-        public List<CardEventLogRun> runs = [];
     }
 
     sealed class SkillTipInfo
@@ -135,11 +131,21 @@ namespace EventLoggerPlugin
     {
         static readonly object Gate = new();
         const int MinEventStrength = 25;
-        static string DataDirectory { get; set; } = Path.Combine("PluginData", "EventLoggerPlugin");
 
         static List<LogEvent> CardEvents = []; // 支援卡事件
         static List<LogEvent> AllEvents = []; // 全部事件（除去排除的）
         static List<int> KeyEvents = [];   // 已发生的关键事件story_id（友人首次点击事件、携带支援卡的支援卡事件）
+        static List<CardEventLogEvent> CardEventLog = []; // 本局连续事件明细（内存态，跨插件读取）
+        static int CurrentRunId = -1;      // 本局育成 ID（single_mode_chara_id）
+        static int CurrentRunScenario;     // 本局剧本 ID
+        static bool CurrentRunFinished;    // 本局是否已养完（finish 端点标记）
+        static int CurrentRunFinishedTurn = -1;
+        static CardEventLogRun? currentRun; // 当前局快照（变化时整体替换）
+        static CardEventLogRun? lastRun;    // 上一局封存快照（切局时保留，供打包上一局）
+        /// <summary>当前局的连续事件快照；跨插件（SendGameStatusPlugin）读取，不再自行落盘。</summary>
+        public static CardEventLogRun? CurrentRun => Volatile.Read(ref currentRun);
+        /// <summary>上一局封存的连续事件快照（切局时保留）。</summary>
+        public static CardEventLogRun? LastRun => Volatile.Read(ref lastRun);
         static int CardEventCount;   // 连续事件发生数
         static int CardEventFinishCount; // 连续事件完成数
         static int CardEventFinishTurn;  // 如果连续事件全走完，记录回合数
@@ -175,12 +181,6 @@ namespace EventLoggerPlugin
         {
             lock (Gate)
                 return [.. InheritGains];
-        }
-
-        internal static void ConfigureDataDirectory(string value)
-        {
-            lock (Gate)
-                DataDirectory = value;
         }
 
         public static void ResetSession(EventLoggerSnapshot snapshot, bool isFullGame)
@@ -446,6 +446,15 @@ namespace EventLoggerPlugin
         static void InitLocked(EventLoggerSnapshot snapshot)
         {
             var chara = RequireChara(snapshot);
+            // 切局：先把上一局的连续事件快照留作 LastRun，供 SendGameStatusPlugin 打包上一局。
+            if (CurrentRunId > 0 && CurrentRunId != chara.single_mode_chara_id &&
+                Volatile.Read(ref currentRun) is { } previous)
+                Volatile.Write(ref lastRun, previous);
+            CurrentRunId = chara.single_mode_chara_id;
+            CurrentRunScenario = chara.scenario_id;
+            CurrentRunFinished = false;
+            CurrentRunFinishedTurn = -1;
+            CardEventLog = [];
             CardEvents = [];
             AllEvents = [];
             KeyEvents = [];
@@ -476,6 +485,7 @@ namespace EventLoggerPlugin
             LastLimit = CaptureLimit(chara);
             PendingInheritLimit = null;
             LastVital = 0;
+            PublishRunLocked();
         }
 
         // 开始记录属性变化
@@ -625,7 +635,7 @@ namespace EventLoggerPlugin
                                     }
                                     if (CardEventFinishCount == SeriesCardIDs.Count)
                                         CardEventFinishTurn = chara.turn;
-                                    WriteLog(chara.scenario_id, chara.single_mode_chara_id, logEntry);
+                                    RecordCardEvent(logEntry);
                                 }
                             }
                             CardEvents.Add(new LogEvent(lastEvent));
@@ -725,45 +735,37 @@ namespace EventLoggerPlugin
             return newTips;
         }
 
-        static void WriteLog(int scenarioId, int runId, CardEventLogEvent entry)
-        {
-            Directory.CreateDirectory(DataDirectory);
-            var filename = Path.Combine(DataDirectory, "card_event.json");
-            var file = LoadLogFile(filename);
-            var run = file.runs.FirstOrDefault(r => r.runId == runId);
-            if (run == null)
+        /// <summary>发布当前局的连续事件快照（调用方须持有 <see cref="Gate"/>）。</summary>
+        static void PublishRunLocked()
+            => Volatile.Write(ref currentRun, new CardEventLogRun
             {
-                run = new CardEventLogRun { runId = runId, scenarioId = scenarioId };
-                file.runs.Add(run);
-            }
-            run.events.Add(entry);
-            File.WriteAllText(filename, JsonConvert.SerializeObject(file, Formatting.Indented));
+                runId = CurrentRunId,
+                scenarioId = CurrentRunScenario,
+                finished = CurrentRunFinished,
+                finishedTurn = CurrentRunFinishedTurn,
+                events = [.. CardEventLog],
+            });
+
+        /// <summary>记录一条连续事件到内存快照（不再写盘，随局包归档）。</summary>
+        static void RecordCardEvent(CardEventLogEvent entry)
+        {
+            CardEventLog.Add(entry);
+            PublishRunLocked();
         }
 
-        /// <summary>标记某局已养完（finish 端点调用）。</summary>
+        /// <summary>标记某局已养完（finish 端点调用）。只更新内存快照，不写文件。</summary>
         public static void NoteRunFinished(int runId, int scenarioId, int turn)
         {
             lock (Gate)
             {
-                Directory.CreateDirectory(DataDirectory);
-                var filename = Path.Combine(DataDirectory, "card_event.json");
-                var file = LoadLogFile(filename);
-                var run = file.runs.FirstOrDefault(r => r.runId == runId);
-                if (run == null)
-                {
-                    run = new CardEventLogRun { runId = runId, scenarioId = scenarioId };
-                    file.runs.Add(run);
-                }
-                run.finished = true;
-                run.finishedTurn = turn;
-                File.WriteAllText(filename, JsonConvert.SerializeObject(file, Formatting.Indented));
+                if (runId <= 0 || runId != CurrentRunId)
+                    return;
+                CurrentRunScenario = scenarioId;
+                CurrentRunFinished = true;
+                CurrentRunFinishedTurn = turn;
+                PublishRunLocked();
             }
         }
-
-        static CardEventLogFile LoadLogFile(string filename)
-            => File.Exists(filename)
-                ? JsonConvert.DeserializeObject<CardEventLogFile>(File.ReadAllText(filename)) ?? new()
-                : new();
 
         /// <summary>
         /// 读取适性

@@ -7,7 +7,6 @@ namespace EventLoggerPlugin;
 
 public sealed class EventLoggerPlugin : IPlugin
 {
-    static string DataDirectory => Path.Combine("PluginData", "EventLoggerPlugin");
     readonly object scenarioGate = new();
     IDisposable? ramenPartProducer;
     IDisposable? pioneerPartProducer;
@@ -21,8 +20,6 @@ public sealed class EventLoggerPlugin : IPlugin
     {
         const int SuccessionDisplayPriority = 3;
 
-        EventLogger.ConfigureDataDirectory(DataDirectory);
-        Directory.CreateDirectory(DataDirectory);
         EventLoggerDisplay.Initialize(context);
         if (context.IsPluginAvailable("RamenScenarioAnalyzer"))
             ramenPartProducer = RegisterRamenPartProducer();
