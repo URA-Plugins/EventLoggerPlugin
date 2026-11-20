@@ -59,6 +59,18 @@ public sealed class EventLoggerPlugin : IPlugin
             invocation => invocation.Endpoint.Path is "/umamusume/single_mode_pioneer/load" or "/umamusume/single_mode_festa/load"
                 ? ValueTask.CompletedTask : AnalyzeLoad(invocation.Payload),
             priority: -1);
+        context.Analyzers.Register<SingleModeFinishResponse>(
+            AnalyzerKind.Response,
+            [EndpointPattern.Wildcard("/umamusume/single_mode*/finish")],
+            invocation => AnalyzeFinish(invocation.Payload),
+            priority: -1);
+        context.Analyzers.Register<SingleModeCheckEventRequest>(
+            AnalyzerKind.Request,
+            [EndpointPattern.Wildcard("/umamusume/single_mode*/check_event")],
+            invocation => invocation.Endpoint.Path is "/umamusume/single_mode_pioneer/check_event" or "/umamusume/single_mode_festa/check_event"
+                ? ValueTask.CompletedTask
+                : AnalyzePlayerChoice(invocation.Payload),
+            priority: -1);
         context.Analyzers.Register<SingleModeTeamTeamRaceEndOutResponse>(
             AnalyzerKind.Response,
             [EndpointPattern.Regex("^/umamusume/single_mode_team/team_race_end(?:_out)?$")],
@@ -223,6 +235,21 @@ public sealed class EventLoggerPlugin : IPlugin
                     null,
                     common.home_info),
                 raceHistory: common.race_history);
+    }
+
+    ValueTask AnalyzeFinish(SingleModeFinishResponse response)
+    {
+        var chara = response.data?.single_mode_finish_common?.chara_info;
+        if (chara != null)
+            EventLogger.NoteRunFinished(chara.single_mode_chara_id, chara.scenario_id, chara.turn);
+        return ValueTask.CompletedTask;
+    }
+
+    ValueTask AnalyzePlayerChoice(SingleModeCheckEventRequest request)
+    {
+        var choiceNumber = request.single_mode_check_event_request_common?.choice_number ?? -1;
+        EventLogger.UpdatePlayerChoice(choiceNumber);
+        return ValueTask.CompletedTask;
     }
 
     ValueTask AnalyzeRaceEnd(SingleModeRaceEndResponse response)
