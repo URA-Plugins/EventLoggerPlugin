@@ -76,9 +76,9 @@ public sealed class TurnStats
     public int motivation;
     public TrainStats[] fiveTrainStats = new TrainStats[5];
     public int playerChoice = -1;
-    // Festa：协议原始 command_id（101–106 普通训练 / 5101–5105 演目稽古 / 601–605 合宿稽古），-1 为未记录
+    // Festa：协议原始 command_id，-1 表示未记录。
     public int rawPlayerChoice = -1;
-    // Festa：本回合执行的是演目稽古（含合宿 601–605）
+    // Festa：仅 5101–5105 是演目稽古。
     public bool isActTraining;
     public bool isTrainingFailed;
     public int[] trainLevel = [1, 1, 1, 1, 1];
