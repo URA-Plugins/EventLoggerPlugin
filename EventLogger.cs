@@ -11,7 +11,7 @@ namespace EventLoggerPlugin
         SingleModeSelectIndexInfo[]? SelectIndexInfo,
         SingleModeHomeInfo? HomeInfo = null);
 
-    internal readonly record struct InheritGain(int Stats, int SkillPoints, int[] Limit);
+    internal readonly record struct InheritGain(int Stats, int SkillPoints, int[] Limit, int[]? StatusPt);
 
     sealed class LogValue
     {
@@ -160,6 +160,8 @@ namespace EventLoggerPlugin
         static List<InheritGain> InheritGains = [];   // 两次继承的属性和技能点
         static int[] LastLimit = new int[5];   // 上一帧观测到的五维上限（协议原值），只留一帧
         static int[]? PendingInheritLimit;    // 继承事件出现那一帧之前的五维上限，结算后清空
+        static int[] LastStatusPt = new int[6];   // 上一帧观测到的原始五维与剩余技能点，只留一帧
+        static int[]? PendingInheritStatusPt;    // 继承事件出现那一帧之前的原始五维与技能点，结算后清空
         static Dictionary<int, SkillTips> lastSkillTips = [];   // 上一次的Hint表
         static Dictionary<int, Gallop.SkillData> lastSkill = [];  // 上一次的技能表
         static Dictionary<string, int> lastProper = [];    // 上一次的适性
@@ -404,6 +406,7 @@ namespace EventLoggerPlugin
                 SuccessEventSuccessCount,
                 [.. InheritGains.Select(gain => gain.Stats)],
                 [.. InheritGains.Select(gain => gain.Limit.ToImmutableArray())],
+                [.. InheritGains.Select(gain => gain.StatusPt)],
                 [.. raceHistory],
                 vitalSpent,
                 LastVital,
@@ -489,6 +492,8 @@ namespace EventLoggerPlugin
             LastValue = new LogValue();
             LastLimit = chara is null ? new int[5] : CaptureLimit(chara);
             PendingInheritLimit = null;
+            LastStatusPt = CaptureStatusPt(chara);
+            PendingInheritStatusPt = null;
             LastVital = 0;
             PublishRunLocked();
         }
@@ -499,6 +504,7 @@ namespace EventLoggerPlugin
             lock (Gate)
             {
                 LastValue = Capture(snapshot);
+                LastStatusPt = CaptureStatusPt(snapshot.CharaInfo);
                 LastEvent = new LogEvent();
                 IsStart = true;
                 PublishLocked();
@@ -559,12 +565,16 @@ namespace EventLoggerPlugin
             // 获得上一个动作或事件的属性并保存
             var currentValue = Capture(snapshot);
             var delta = currentValue - LastValue;
-            // 继承事件待结算：留住上限基线。效果可能在事件帧当帧就生效，也可能下一帧才生效，
+            // 继承事件待结算：留住上限与原始五维/PT 基线。效果可能在事件帧当帧就生效，也可能下一帧才生效，
             // 故取「上一帧」与「本帧」的逐项较小值——上限只增不减，较小值一定是继承前那一档。
             // 必须在下面的事件重发早退之前取，否则重发帧会漏掉基线。
-            if (PendingInheritLimit is null && uncheckedEvents is { Length: > 0 } &&
-                uncheckedEvents[0].story_id == 400000040)
-                PendingInheritLimit = LowerLimit(LastLimit, CaptureLimit(chara));
+            if (uncheckedEvents is { Length: > 0 } && uncheckedEvents[0].story_id == 400000040)
+            {
+                if (PendingInheritLimit is null)
+                    PendingInheritLimit = LowerLimit(LastLimit, CaptureLimit(chara));
+                if (PendingInheritStatusPt is null)
+                    PendingInheritStatusPt = LowerStatusPt(LastStatusPt, CaptureStatusPt(chara));
+            }
             // 选项尚未生效，或同一事件与状态重发时，等待事件推进后再结算。
             if ((lastEvent.PendingChoice is not null || delta.IsEmpty) &&
                 lastEvent.Turn == chara.turn && uncheckedEvents is { Length: > 0 } &&
@@ -619,8 +629,17 @@ namespace EventLoggerPlugin
                         }
                         else
                             limitGain = [];    // 基线没拿到，留空而不是填 0
+                        int[]? statusPtGain = null;
+                        if (PendingInheritStatusPt is { } beforeStatusPt)
+                        {
+                            var now = CaptureStatusPt(chara);
+                            statusPtGain = new int[6];
+                            for (var i = 0; i < 6; i++)
+                                statusPtGain[i] = Math.Max(0, now[i] - beforeStatusPt[i]);
+                        }
                         PendingInheritLimit = null;
-                        InheritGains.Add(new(lastEvent.Stats, lastEvent.Pt, limitGain));
+                        PendingInheritStatusPt = null;
+                        InheritGains.Add(new(lastEvent.Stats, lastEvent.Pt, limitGain, statusPtGain));
                     }
                 } // if excludedevents
                 var next = uncheckedEvents.FirstOrDefault();
@@ -634,6 +653,7 @@ namespace EventLoggerPlugin
             // 保存当前回合数和story_id到lastEvent，用于下次调用
             LastValue = currentValue;
             LastLimit = CaptureLimit(chara);
+            LastStatusPt = CaptureStatusPt(chara);
             lastEvent.Turn = chara.turn;
         }
 
@@ -652,6 +672,31 @@ namespace EventLoggerPlugin
         {
             var result = new int[5];
             for (var i = 0; i < 5; i++)
+                result[i] = Math.Min(a[i], b[i]);
+            return result;
+        }
+
+        /// <summary>原始五维与剩余技能点（协议原值，不做 1200 以上不减半换算）。</summary>
+        static int[] CaptureStatusPt(SingleModeChara? chara)
+        {
+            if (chara is null)
+                return new int[6];
+            return
+            [
+                chara.speed,
+                chara.stamina,
+                chara.power,
+                chara.guts,
+                chara.wiz,
+                chara.skill_point
+            ];
+        }
+
+        /// <summary>逐项取较小值，用于从两帧里取继承前的原始五维与技能点基线。</summary>
+        static int[] LowerStatusPt(int[] a, int[] b)
+        {
+            var result = new int[6];
+            for (var i = 0; i < 6; i++)
                 result[i] = Math.Min(a[i], b[i]);
             return result;
         }

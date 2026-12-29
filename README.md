@@ -12,7 +12,7 @@ An `effect_type`-only succession event records its baseline and reports the revi
 
 轮次快照的 `SingleModeCharaId` 标识当前统计所属的育成。调用 `ResetSession` 或 `ResetAndStartSession` 时，ID 与统计一起重置。切换到由其他插件管理的育成时，先清除上一局统计，等待该插件建立会话。消费方只应在 ID 为正且与目标育成一致时使用快照中的统计。
 
-与 SendGameStatusPlugin `2026.12.3` 联动时，需使用包含 `SingleModeCharaId` 的 EventLoggerPlugin `2026.11.20`。从源码构建时，以 SendGameStatusPlugin 固定的子模块提交为准。
+与 SendGameStatusPlugin `2026.12.29` 联动时，需使用包含 `SingleModeCharaId` 与 `InheritStatusPt` 的 EventLoggerPlugin `2026.12.29`。从源码构建时，以 SendGameStatusPlugin 固定的子模块提交为准。
 
 轮次快照的 `KeyEvents` 记录友人首次点击事件与携带支援卡的连续事件；`SkillPtSpent` 按相邻状态的技能点减少量累计。普通、Pioneer 与 Festa 的 `gain_skills` 响应更新消耗统计，重复响应不重复累计。`IsAfterTraining(turn)` 表示该回合已发出行动请求，包含训练、休息和 Pioneer 岛训练，不表示行动成功。
 
@@ -20,9 +20,11 @@ An `effect_type`-only succession event records its baseline and reports the revi
 
 继承收益显示改为逐次数值着色：每次继承各自按阈值取色（`<180` 红、`180–359` 亮青、`≥360` 亮绿，可在 `EventConstants.InheritStatsRedBelow` / `InheritStatsGreenFrom` 配置），PT 保持亮青；Festa、Ramen、Legend、Pioneer 四个面板统一。
 
+轮次快照的 `InheritStatusPt` 按继承顺序记录每次继承的原始五维与剩余技能点增量 `[速, 耐, 力, 根, 智, PT]`（不做 1200 以上不减半换算）；该次继承无基线时为 `null`。`InheritStats` 仍是修正后的总属性增量，显示与颜色口径不变。
+
 Festa 接收开局、载入、事件、稽古、教诲装备、检查点、演出、比赛及学技能响应。`5101–5105` 映射到五种训练，按完整命令 ID 合并 home 与 Festa 增量；可执行稽古优先，否则取普通训练，与 Festa 面板口径一致。连续事件根据 Host 名字库的支援卡类型排除友人卡（含 `30323`），并保留特殊卡排除规则。
 
-Festa 联动使用 `deps/FestaScenarioAnalyzer` 源码依赖、manifest 软依赖与延迟桥接；Festa 不反向引用 EventLogger。配套版本为 EventLoggerPlugin `2026.11.20` 和 FestaScenarioAnalyzer `2026.11.5`。附加区域及其历史显示连续事件、训练失败、事件数、继承收益和胜场；无内容不占位，同键更新不增加历史或未读。任一插件单独安装可使用自身功能。
+Festa 联动使用 `deps/FestaScenarioAnalyzer` 源码依赖、manifest 软依赖与延迟桥接；Festa 不反向引用 EventLogger。配套版本为 EventLoggerPlugin `2026.12.29` 和 FestaScenarioAnalyzer `2026.11.5`。附加区域及其历史显示连续事件、训练失败、事件数、继承收益和胜场；无内容不占位，同键更新不增加历史或未读。任一插件单独安装可使用自身功能。
 
 2026-11-01 隔离回放验证 36 次稽古映射、55 次训练收益、17 场比赛与两次技能消费（8,470、1,163，累计 9,633）。六张支援卡中的友人 `30323` 不计入连续事件，总量为 15。
 
