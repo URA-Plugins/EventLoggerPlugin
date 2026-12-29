@@ -10,6 +10,10 @@ Complete succession choices from `check_event`, `exec_command`, and `load` are p
 
 An `effect_type`-only succession event records its baseline and reports the revised five-stat gain together with the skill-point gain in the linked ScenarioAnalyzer `Extra` rows after the following response.
 
+轮次快照的 `SingleModeCharaId` 标识当前统计所属的育成。调用 `ResetSession` 或 `ResetAndStartSession` 时，ID 与统计一起重置。切换到由其他插件管理的育成时，先清除上一局统计，等待该插件建立会话。消费方只应在 ID 为正且与目标育成一致时使用快照中的统计。
+
+与 SendGameStatusPlugin `2026.12.3` 联动时，需使用包含 `SingleModeCharaId` 的 EventLoggerPlugin `2026.11.20`。从源码构建时，以 SendGameStatusPlugin 固定的子模块提交为准。
+
 轮次快照的 `KeyEvents` 记录友人首次点击事件与携带支援卡的连续事件；`SkillPtSpent` 按相邻状态的技能点减少量累计。普通、Pioneer 与 Festa 的 `gain_skills` 响应更新消耗统计，重复响应不重复累计。`IsAfterTraining(turn)` 表示该回合已发出行动请求，包含训练、休息和 Pioneer 岛训练，不表示行动成功。
 
 训练请求与结果通过 `GameHttpHeaders.RequestId` 关联；普通、Pioneer 岛训练与 Festa 共用一条待匹配训练记录。响应 ID 不匹配时继续解析响应，不消费其他请求的训练记录，也不将训练失败归入未知回合。会话重置及插件卸载时清空待匹配记录。Festa 只在匹配成功后按请求回合记录响应中的原始指令。演目稽古（`5101–5105`）与普通训练（含合宿 `601–605`）分别累计到 `ActTrainingCounts` 和 `NormalTrainingCounts`。成功（`result_state == 2`）计数，失败（`1`）标记训练失败。同回合重复帧不重复计数。

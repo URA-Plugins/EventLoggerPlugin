@@ -12,7 +12,6 @@ public sealed class EventLoggerPlugin : IPlugin
     IDisposable? ramenPartProducer;
     IDisposable? pioneerPartProducer;
     IDisposable? festaPartProducer;
-    int scenarioCharaId;
     PendingTraining? pendingTraining;
 
     sealed record PendingTraining(Guid RequestId, int Turn);
@@ -394,16 +393,29 @@ public sealed class EventLoggerPlugin : IPlugin
         return ValueTask.CompletedTask;
     }
 
+    static bool TracksScenario(int scenarioId)
+        => scenarioId is (int)ScenarioType.Legend or (int)ScenarioType.Ramen or (int)ScenarioType.Pioneer or (int)ScenarioType.Festa;
+
     bool PrepareScenarioSession(EventLoggerSnapshot snapshot)
     {
-        if (snapshot.CharaInfo is not { } chara ||
-            chara.scenario_id is not ((int)ScenarioType.Legend or (int)ScenarioType.Ramen or (int)ScenarioType.Pioneer or (int)ScenarioType.Festa))
+        if (snapshot.CharaInfo is not { } chara)
             return false;
 
         lock (scenarioGate)
         {
             var round = EventLogger.Current;
-            var reset = scenarioCharaId != chara.single_mode_chara_id ||
+            var changed = round.SingleModeCharaId != chara.single_mode_chara_id;
+            // 其余剧本由各自的插件建立统计会话，切局时先清掉上一局的基线。
+            if (!TracksScenario(chara.scenario_id))
+            {
+                if (!changed || round.SingleModeCharaId == 0)
+                    return false;
+                Interlocked.Exchange(ref pendingTraining, null);
+                EventLogger.EndSession();
+                return true;
+            }
+
+            var reset = changed ||
                 round.Scenario != chara.scenario_id ||
                 chara.turn == 1 && round.CurrentTurn != 1 ||
                 chara.turn != 1 &&
@@ -412,7 +424,6 @@ public sealed class EventLoggerPlugin : IPlugin
             if (!reset)
                 return false;
 
-            scenarioCharaId = chara.single_mode_chara_id;
             Interlocked.Exchange(ref pendingTraining, null);
             EventLogger.ResetAndStartSession(snapshot, isFullGame: chara.turn == 1);
             return true;
@@ -423,7 +434,7 @@ public sealed class EventLoggerPlugin : IPlugin
         List<string> pioneerWarnings, SingleModeFestaDataSet? festaDataSet)
     {
         if (snapshot.CharaInfo is not { } chara ||
-            chara.scenario_id is not ((int)ScenarioType.Legend or (int)ScenarioType.Ramen or (int)ScenarioType.Pioneer or (int)ScenarioType.Festa) ||
+            !TracksScenario(chara.scenario_id) ||
             chara.scenario_id != (int)ScenarioType.Pioneer && snapshot.HomeInfo is null)
             return;
 
@@ -484,8 +495,7 @@ public sealed class EventLoggerPlugin : IPlugin
 
     static void EnsureScenarioTurn(EventLoggerSnapshot snapshot)
     {
-        if (snapshot.CharaInfo is { } chara &&
-            chara.scenario_id is (int)ScenarioType.Legend or (int)ScenarioType.Ramen or (int)ScenarioType.Pioneer or (int)ScenarioType.Festa)
+        if (snapshot.CharaInfo is { } chara && TracksScenario(chara.scenario_id))
             EventLogger.EnsureScenarioTurn(chara.scenario_id, chara.turn);
     }
 

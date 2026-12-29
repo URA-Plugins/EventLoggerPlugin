@@ -175,6 +175,7 @@ namespace EventLoggerPlugin
         static LogValue LastValue = new();   // 前一次调用时的总属性
         static LogEvent LastEvent = new();   // 本次调用时已经结束的事件
         static bool IsStart;
+        static int sessionCharaId;
         static int InitTurn;    // 调用Init时的起始回合数
         static FrozenSet<int> SeriesCardIDs = FrozenSet<int>.Empty;
         static int vitalSpent;  // 温泉杯统计体力消耗
@@ -198,10 +199,15 @@ namespace EventLoggerPlugin
         }
 
         public static void ResetSession(EventLoggerSnapshot snapshot, bool isFullGame)
+            => ResetStatistics(RequireChara(snapshot), isFullGame);
+
+        internal static void EndSession() => ResetStatistics(null, isFullGame: false);
+
+        static void ResetStatistics(SingleModeChara? chara, bool isFullGame)
         {
             lock (Gate)
             {
-                InitLocked(snapshot);
+                InitLocked(chara);
                 GameStats.Reset(isFullGame);
                 PublishLocked();
             }
@@ -214,7 +220,7 @@ namespace EventLoggerPlugin
         {
             lock (Gate)
             {
-                InitLocked(snapshot);
+                InitLocked(RequireChara(snapshot));
                 GameStats.Reset(isFullGame);
                 IsStart = true;
                 LastValue = Capture(snapshot);
@@ -418,7 +424,10 @@ namespace EventLoggerPlugin
                 skillPtSpent,
                 AfterTrainingTurn,
                 [.. GameStats.NormalTrainingCounts],
-                [.. GameStats.ActTrainingCounts]));
+                [.. GameStats.ActTrainingCounts])
+            {
+                SingleModeCharaId = sessionCharaId
+            });
         }
 
         // 获取当前的属性
@@ -452,9 +461,8 @@ namespace EventLoggerPlugin
                 ?? throw new InvalidOperationException("EventLogger 需要响应 DTO 的 chara_info。");
 
         // 这个方法在重复发送第一回合时会被反复调用，需要可重入
-        static void InitLocked(EventLoggerSnapshot snapshot)
+        static void InitLocked(SingleModeChara? chara)
         {
-            var chara = RequireChara(snapshot);
             CardEvents = [];
             AllEvents = [];
             KeyEvents = [];
@@ -469,9 +477,11 @@ namespace EventLoggerPlugin
             CurrentScenario = 0;
             AfterTrainingTurn = -1;
             IsStart = false;
-            InitTurn = chara.turn;
+            sessionCharaId = chara?.single_mode_chara_id ?? 0;
+            InitTurn = chara?.turn ?? 0;
             // 需要传入SupportCard数组以确认带了哪些卡
-            SeriesCardIDs = chara.support_card_array.Select(x => x.support_card_id).Where(IsSeriesCard).ToFrozenSet();
+            SeriesCardIDs = chara is null ? FrozenSet<int>.Empty
+                : chara.support_card_array.Select(x => x.support_card_id).Where(IsSeriesCard).ToFrozenSet();
             CardEventRemaining = SeriesCardIDs.Sum(id => SeriesStepCount(id, id / 10000));
             lastSkill = new Dictionary<int, Gallop.SkillData>();
             lastSkillTips = new Dictionary<int, SkillTips>();
@@ -481,7 +491,7 @@ namespace EventLoggerPlugin
             captureVitalSpending = false;
             LastEvent = new LogEvent();
             LastValue = new LogValue();
-            LastLimit = CaptureLimit(chara);
+            LastLimit = chara is null ? new int[5] : CaptureLimit(chara);
             PendingInheritLimit = null;
             LastVital = 0;
         }
@@ -525,7 +535,7 @@ namespace EventLoggerPlugin
             // sanity check
             if (LastEvent == null)
             {
-                InitLocked(snapshot);
+                InitLocked(chara);
                 IsStart = true;
             }
             var lastEvent = LastEvent

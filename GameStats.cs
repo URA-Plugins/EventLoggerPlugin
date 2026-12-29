@@ -235,6 +235,9 @@ public sealed record EventLoggerRoundSnapshot(
     ImmutableArray<int> NormalTrainingCounts,
     ImmutableArray<int> ActTrainingCounts)
 {
+    /// <summary>统计会话对应的育成 ID。未建立会话时为 0。</summary>
+    public int SingleModeCharaId { get; init; }
+
     public static EventLoggerRoundSnapshot Empty { get; } = new(
         false,
         0,
