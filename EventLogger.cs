@@ -12,7 +12,7 @@ namespace EventLoggerPlugin
         SingleModeSelectIndexInfo[]? SelectIndexInfo,
         SingleModeHomeInfo? HomeInfo = null);
 
-    internal readonly record struct InheritGain(int Stats, int SkillPoints);
+    internal readonly record struct InheritGain(int Stats, int SkillPoints, int[] Limit);
 
     sealed class LogValue
     {
@@ -52,6 +52,8 @@ namespace EventLoggerPlugin
         public LogValue Value = new();
         public int Turn = 0;
         public int StoryId = -1;
+        public int EventId = -1;
+        public (Guid RequestId, int Number)? PendingChoice;
         public int SelectIndex = -1;    // 返回的选择结果
         public int EventType = 0;
         public int Pt => Value.Pt;
@@ -95,15 +97,46 @@ namespace EventLoggerPlugin
             value.EventStrength);
     }
 
-    sealed class CardEventLogEntry
+    /// <summary>一条连续事件记录。</summary>
+    public sealed class CardEventLogEvent
     {
-        public int scenarioId = 0;  // 剧本ID
-        public int turn = -1;       // 回合数
-        public int eventType = 0;   // 事件类型 4-系统，5-马娘，8-支援卡
-        public int cardId = -1;     // 支援卡ID eventType=8时生效
-        public int rarity = -1;     // 稀有度
-        public int step = 0;        // 连续事件步数
+        public int turn = -1;        // 回合数（1-based）
+        public int eventType = 0;    // 事件类型 4-系统，5-马娘，8-支援卡
+        public int cardId = -1;      // 支援卡ID eventType=8时生效
+        public int rarity = -1;      // 稀有度
+        public int step = 0;         // 连续事件步数
+        public int seriesCount = -1; // 该卡应有的连续事件段数（特殊卡 1，其余 = 稀有度）
         public bool isFinished = false;
+    }
+
+    /// <summary>一局连续事件记录（按 single_mode_chara_id 分组）。</summary>
+    public sealed class CardEventLogRun
+    {
+        public int runId = -1;        // single_mode_chara_id
+        public int scenarioId = 0;    // 剧本ID
+        public bool finished = false; // 是否养完（由 single_mode/finish 标记）
+        public int finishedTurn = -1; // 养完时的回合
+        public List<CardEventLogEvent> events = [];
+    }
+
+    /// <summary>card_event.json 顶层结构。</summary>
+    sealed class CardEventLogFile
+    {
+        [JsonProperty(Required = Required.Always)]
+        public int schemaVersion = 2;
+        [JsonProperty(Required = Required.Always)]
+        public List<CardEventLogRun> runs = [];
+
+        public CardEventLogRun GetOrAddRun(int runId, int scenarioId)
+        {
+            var run = runs.FirstOrDefault(r => r.runId == runId);
+            if (run is null)
+            {
+                run = new CardEventLogRun { runId = runId, scenarioId = scenarioId };
+                runs.Add(run);
+            }
+            return run;
+        }
     }
 
     sealed class SkillTipInfo
@@ -132,6 +165,8 @@ namespace EventLoggerPlugin
         static int CurrentScenario;  // 记录当前剧本，用于判断成功事件
         static int AfterTrainingTurn = -1;   // 最近一次点击指令的回合，-1表示本局尚未行动；任何指令选择后即进入该回合"训练后"状态
         static List<InheritGain> InheritGains = [];   // 两次继承的属性和技能点
+        static int[] LastLimit = new int[5];   // 上一帧观测到的五维上限（协议原值），只留一帧
+        static int[]? PendingInheritLimit;    // 继承事件出现那一帧之前的五维上限，结算后清空
         static Dictionary<int, SkillTips> lastSkillTips = [];   // 上一次的Hint表
         static Dictionary<int, Gallop.SkillData> lastSkill = [];  // 上一次的技能表
         static Dictionary<string, int> lastProper = [];    // 上一次的适性
@@ -141,7 +176,6 @@ namespace EventLoggerPlugin
         static LogEvent LastEvent = new();   // 本次调用时已经结束的事件
         static bool IsStart;
         static int InitTurn;    // 调用Init时的起始回合数
-        static List<int> CardIDs = [];   // 存放配卡，以过滤乱入事件
         static FrozenSet<int> SeriesCardIDs = FrozenSet<int>.Empty;
         static int vitalSpent;  // 温泉杯统计体力消耗
         static int skillPtSpent; // 本局累计花掉的技能点
@@ -321,6 +355,35 @@ namespace EventLoggerPlugin
             }
         }
 
+        /// <summary>
+        /// 记录 Festa（scenario 15）本回合执行的指令。协议 <c>command_result.command_id</c>
+        /// 同时给出原始指令与结果（1 = 失败 / 2 = 成功），据此区分普通训练与演目稽古并累计次数；
+        /// 同一回合只记第一次，重复帧不会重复计数。
+        /// </summary>
+        internal static void RecordFestaCommand(int turn, SingleModeCommandResult result)
+        {
+            lock (Gate)
+            {
+                if (result.result_state is not (1 or 2) || (uint)turn >= GameStats.Turns.Length ||
+                    GameStats.Turns[turn] is not { rawPlayerChoice: < 0 } stats ||
+                    !GameGlobal.ToTrainId.TryGetValue(result.command_id, out var trainId) ||
+                    !GameGlobal.ToTrainIndex.TryGetValue(result.command_id, out var slot))
+                    return;
+
+                stats.rawPlayerChoice = result.command_id;
+                stats.playerChoice = trainId;
+                stats.isActTraining = result.command_id is >= 5101 and <= 5105;
+                stats.isTrainingFailed = result.result_state == 1;
+                if (!stats.isTrainingFailed)
+                {
+                    var counts = stats.isActTraining ? GameStats.ActTrainingCounts : GameStats.NormalTrainingCounts;
+                    counts[slot]++;
+                }
+                GameStats.RefreshSummary();
+                PublishLocked();
+            }
+        }
+
         static void PublishLocked()
         {
             Volatile.Write(ref current, new(
@@ -347,12 +410,15 @@ namespace EventLoggerPlugin
                 SuccessEventSelectCount,
                 SuccessEventSuccessCount,
                 [.. InheritGains.Select(gain => gain.Stats)],
+                [.. InheritGains.Select(gain => gain.Limit.ToImmutableArray())],
                 [.. raceHistory],
                 vitalSpent,
                 LastVital,
                 captureVitalSpending,
                 skillPtSpent,
-                AfterTrainingTurn));
+                AfterTrainingTurn,
+                [.. GameStats.NormalTrainingCounts],
+                [.. GameStats.ActTrainingCounts]));
         }
 
         // 获取当前的属性
@@ -405,9 +471,8 @@ namespace EventLoggerPlugin
             IsStart = false;
             InitTurn = chara.turn;
             // 需要传入SupportCard数组以确认带了哪些卡
-            CardIDs = chara.support_card_array.Select(x => x.support_card_id).ToList();
-            SeriesCardIDs = CardIDs.Where(IsSeriesCard).ToFrozenSet();
-            CardEventRemaining = SeriesCardIDs.Sum(id => id / 10000);
+            SeriesCardIDs = chara.support_card_array.Select(x => x.support_card_id).Where(IsSeriesCard).ToFrozenSet();
+            CardEventRemaining = SeriesCardIDs.Sum(id => SeriesStepCount(id, id / 10000));
             lastSkill = new Dictionary<int, Gallop.SkillData>();
             lastSkillTips = new Dictionary<int, SkillTips>();
             lastProper = new Dictionary<string, int>();
@@ -416,6 +481,8 @@ namespace EventLoggerPlugin
             captureVitalSpending = false;
             LastEvent = new LogEvent();
             LastValue = new LogValue();
+            LastLimit = CaptureLimit(chara);
+            PendingInheritLimit = null;
             LastVital = 0;
         }
 
@@ -432,11 +499,11 @@ namespace EventLoggerPlugin
         }
 
         // 结束记录前一个事件的属性变化，并保存
-        internal static void Update(EventLoggerSnapshot snapshot)
+        internal static void Update(EventLoggerSnapshot snapshot, Guid? requestId)
         {
             lock (Gate)
             {
-                UpdateLocked(snapshot);
+                UpdateLocked(snapshot, requestId);
                 PublishLocked();
             }
         }
@@ -451,7 +518,7 @@ namespace EventLoggerPlugin
             }
         }
 
-        static void UpdateLocked(EventLoggerSnapshot snapshot)
+        static void UpdateLocked(EventLoggerSnapshot snapshot, Guid? requestId = null)
         {
             var chara = RequireChara(snapshot);
             var uncheckedEvents = snapshot.UncheckedEvents;
@@ -485,8 +552,15 @@ namespace EventLoggerPlugin
             // 获得上一个动作或事件的属性并保存
             var currentValue = Capture(snapshot);
             var delta = currentValue - LastValue;
-            // 同一待处理事件与状态重发时，等待事件推进后再结算。
-            if (delta.IsEmpty && lastEvent.Turn == chara.turn && uncheckedEvents is { Length: > 0 } &&
+            // 继承事件待结算：留住上限基线。效果可能在事件帧当帧就生效，也可能下一帧才生效，
+            // 故取「上一帧」与「本帧」的逐项较小值——上限只增不减，较小值一定是继承前那一档。
+            // 必须在下面的事件重发早退之前取，否则重发帧会漏掉基线。
+            if (PendingInheritLimit is null && uncheckedEvents is { Length: > 0 } &&
+                uncheckedEvents[0].story_id == 400000040)
+                PendingInheritLimit = LowerLimit(LastLimit, CaptureLimit(chara));
+            // 选项尚未生效，或同一事件与状态重发时，等待事件推进后再结算。
+            if ((lastEvent.PendingChoice is not null || delta.IsEmpty) &&
+                lastEvent.Turn == chara.turn && uncheckedEvents is { Length: > 0 } &&
                 uncheckedEvents[0].story_id == lastEvent.StoryId)
                 return;
             lastEvent.Value = delta;
@@ -503,63 +577,15 @@ namespace EventLoggerPlugin
             // 分析事件
             if (IsStart && uncheckedEvents != null)
             {
-                if (uncheckedEvents.Length > 0)
-                {
-                    var choices = uncheckedEvents.First().event_contents_info.choice_array;
-                    if (choices.Length > 0)
-                        lastEvent.SelectIndex = FirstSelectIndex(choices[0]);
-                }
-
-                // 分析事件
-                var eventType = lastEvent.StoryId / 100000000;
-                var rarity = lastEvent.StoryId / 10000000 % 10;    // 取第二位-稀有度
-                var which = lastEvent.StoryId % 100;   // 取低2位
-                var cardId = lastEvent.StoryId / 1000 % 100000;
-
-                // 记录已发生的关键事件：友人首次点击事件
+                // 连续事件在响应结算时统一入账，请求只暂存玩家选择。
                 if (EventConstants.FriendFirstEvents.Contains(lastEvent.StoryId))
                     KeyEvents.Add(lastEvent.StoryId);
 
                 if (!EventConstants.ExcludedEvents.Contains(lastEvent.StoryId))
                 {
-                    // 首先判断是否为支援卡事件，如"8 30161 003"
-                    if (eventType == 8)
+                    if (lastEvent.StoryId / 100000000 == 8)
                     {
-                        if (which <= rarity && IsSeriesCard(cardId))    // 是连续事件
-                        {
-                            if (CardIDs.Contains(cardId))   // 是携带的支援卡
-                            {
-                                // 记录已发生的关键事件：携带支援卡的连续事件
-                                KeyEvents.Add(lastEvent.StoryId);
-                                // sanity check 防止重入
-                                if (!CardEvents.Any(e => e.StoryId == lastEvent.StoryId))
-                                {
-                                    ++CardEventCount;
-                                    --CardEventRemaining;
-                                    // 记录事件
-                                    var logEntry = new CardEventLogEntry
-                                    {
-                                        scenarioId = chara.scenario_id,
-                                        turn = chara.turn,
-                                        eventType = eventType,
-                                        cardId = cardId,
-                                        rarity = rarity,
-                                        step = which,
-                                        isFinished = false
-                                    };
-                                    if (which == rarity)
-                                    {
-                                        ++CardEventFinishCount;    // 走完了N个事件（N是稀有度）则认为连续事件走完了                                    
-                                        logEntry.isFinished = true;
-                                    }
-                                    if (CardEventFinishCount == SeriesCardIDs.Count)
-                                        CardEventFinishTurn = chara.turn;
-                                    WriteLog(logEntry);
-                                }
-                            }
-                            CardEvents.Add(new LogEvent(lastEvent));
-                        }
-                        AllEvents.Add(new LogEvent(lastEvent));
+                        RecordCardEvent(chara, lastEvent, requestId);
                     }
                     else if (!lastEvent.Value.IsEmpty && lastEvent.Pt >= 0)
                     {
@@ -576,14 +602,51 @@ namespace EventLoggerPlugin
                     // 分析特殊事件
                     if (lastEvent.StoryId == 400000040)    // 继承
                     {
-                        InheritGains.Add(new(lastEvent.Stats, lastEvent.Pt));
+                        int[] limitGain;
+                        if (PendingInheritLimit is { } before)
+                        {
+                            var now = CaptureLimit(chara);
+                            limitGain = new int[5];
+                            for (var i = 0; i < 5; i++)
+                                limitGain[i] = Math.Max(0, now[i] - before[i]);
+                        }
+                        else
+                            limitGain = [];    // 基线没拿到，留空而不是填 0
+                        PendingInheritLimit = null;
+                        InheritGains.Add(new(lastEvent.Stats, lastEvent.Pt, limitGain));
                     }
                 } // if excludedevents
-                lastEvent.StoryId = uncheckedEvents.Length > 0 ? uncheckedEvents.First().story_id : -1;
+                var next = uncheckedEvents.FirstOrDefault();
+                lastEvent.StoryId = next?.story_id ?? -1;
+                lastEvent.EventId = next?.event_id ?? -1;
+                lastEvent.PendingChoice = null;
+                // 下一事件的选项不属于刚结算的上一事件。
+                lastEvent.SelectIndex = FirstSelectIndex(
+                    next?.event_contents_info?.choice_array?.FirstOrDefault()?.select_index_info_array) ?? -1;
             } // if isstart
             // 保存当前回合数和story_id到lastEvent，用于下次调用
             LastValue = currentValue;
+            LastLimit = CaptureLimit(chara);
             lastEvent.Turn = chara.turn;
+        }
+
+        /// <summary>五维上限，协议原值（不做 1200 以上不减半换算）。</summary>
+        static int[] CaptureLimit(SingleModeChara chara) =>
+        [
+            chara.max_speed,
+            chara.max_stamina,
+            chara.max_power,
+            chara.max_guts,
+            chara.max_wiz
+        ];
+
+        /// <summary>逐项取较小值。上限只增不减，用于从两帧里取「继承前」那一档。</summary>
+        static int[] LowerLimit(int[] a, int[] b)
+        {
+            var result = new int[5];
+            for (var i = 0; i < 5; i++)
+                result[i] = Math.Min(a[i], b[i]);
+            return result;
         }
 
         static Dictionary<int, SkillTips> SkillTipsToDict(SkillTips[] tips)
@@ -623,16 +686,56 @@ namespace EventLoggerPlugin
             return newTips;
         }
 
-        static void WriteLog(CardEventLogEntry entry)
+        static void WriteLog(int scenarioId, int runId, CardEventLogEvent entry)
+        {
+            var file = LoadLogFile();
+            var run = file.GetOrAddRun(runId, scenarioId);
+            // 读档或进程重启后，内存中的事件去重记录已清空。
+            if (run.events.Any(e => e.cardId == entry.cardId && e.step == entry.step))
+                return;
+            run.events.Add(entry);
+            SaveLogFile(file);
+        }
+
+        /// <summary>按育成 ID 读取一份独立的连续事件快照，未记录该局时返回 null。</summary>
+        public static CardEventLogRun? GetCardEventRun(int runId)
+        {
+            lock (Gate)
+                return LoadLogFile().runs.FirstOrDefault(r => r.runId == runId);
+        }
+
+        /// <summary>标记某局已养完（finish 端点调用）。</summary>
+        public static void NoteRunFinished(int runId, int scenarioId, int turn)
+        {
+            lock (Gate)
+            {
+                var file = LoadLogFile();
+                var run = file.GetOrAddRun(runId, scenarioId);
+                if (run.finished && run.finishedTurn == turn)
+                    return;
+                run.finished = true;
+                run.finishedTurn = turn;
+                SaveLogFile(file);
+            }
+        }
+
+        static string LogFilePath => Path.Combine(DataDirectory, "card_event.json");
+
+        static CardEventLogFile LoadLogFile()
+        {
+            if (!File.Exists(LogFilePath))
+                return new();
+            var file = JsonConvert.DeserializeObject<CardEventLogFile>(File.ReadAllText(LogFilePath));
+            return file is { schemaVersion: 2 } ? file
+                : throw new InvalidDataException($"无法读取 {LogFilePath}，需要版本 2 的连续事件记录。");
+        }
+
+        static void SaveLogFile(CardEventLogFile file)
         {
             Directory.CreateDirectory(DataDirectory);
-            var filename = Path.Combine(DataDirectory, "events.json");
-            var events = File.Exists(filename)
-                ? JsonConvert.DeserializeObject<List<CardEventLogEntry>>(File.ReadAllText(filename)) ?? []
-                : [];
-
-            events.Add(entry);
-            File.WriteAllText(filename, JsonConvert.SerializeObject(events, Formatting.Indented));
+            var temp = LogFilePath + ".tmp";
+            File.WriteAllText(temp, JsonConvert.SerializeObject(file, Formatting.Indented));
+            File.Move(temp, LogFilePath, overwrite: true);
         }
 
         /// <summary>
@@ -671,6 +774,76 @@ namespace EventLoggerPlugin
             => cardId / 10000 > 1 && !EventConstants.ExcludedFriendCards.Contains(cardId) &&
                 !UmamusumeResponseAnalyzer.Database.Names.GetRequiredSupportCard(cardId).IsFriendCard;
 
+        /// <summary>该卡应有的连续事件段数：特殊卡固定 1 段，其余等于稀有度。</summary>
+        static int SeriesStepCount(int cardId, int rarity)
+            => EventConstants.CardEventSpecialCount.TryGetValue(cardId, out var count) ? count : rarity;
+
+        internal static void RecordEventChoice(SingleModeCheckEventRequestCommon choice, Guid requestId)
+        {
+            lock (Gate)
+            {
+                if (LastEvent.EventId == choice.event_id && LastEvent.Turn == choice.current_turn)
+                    LastEvent.PendingChoice = (requestId, choice.choice_number);
+            }
+        }
+
+        static bool IsEventBreaking(LogEvent entry, Guid? requestId)
+        {
+            if (!UmamusumeResponseAnalyzer.Database.Events.TryGetValue(entry.StoryId, out var story))
+                return false;
+
+            var option = 0;
+            var variant = entry.SelectIndex;
+            if (entry.PendingChoice is { } choice)
+            {
+                if (choice.RequestId != requestId || choice.Number <= 0)
+                    return false;
+                option = choice.Number - 1;
+                variant = 0;
+            }
+            return option < story.Choices.Count && (uint)variant < story.Choices[option].Count &&
+                story.Choices[option][variant].SuccessEffectValue?.Extras?.Any(x => x.Contains("打ち切り")) == true;
+        }
+
+        static void RecordCardEvent(SingleModeChara chara, LogEvent entry, Guid? requestId)
+        {
+            var storyId = entry.StoryId;
+            var rarity = storyId / 10000000 % 10;
+            var step = storyId % 100;
+            var cardId = storyId / 1000 % 100000;
+            var seriesCount = SeriesStepCount(cardId, rarity);
+            if (step <= seriesCount && IsSeriesCard(cardId))
+            {
+                if (CardEvents.Any(e => e.StoryId == storyId))
+                    return;
+                if (SeriesCardIDs.Contains(cardId))
+                {
+                    var finished = step == seriesCount || IsEventBreaking(entry, requestId);
+                    WriteLog(chara.scenario_id, chara.single_mode_chara_id, new CardEventLogEvent
+                    {
+                        turn = chara.turn,
+                        eventType = 8,
+                        cardId = cardId,
+                        rarity = rarity,
+                        step = step,
+                        seriesCount = seriesCount,
+                        isFinished = finished
+                    });
+                    KeyEvents.Add(storyId);
+                    CardEventCount++;
+                    CardEventRemaining--;
+                    if (finished)
+                    {
+                        CardEventRemaining -= seriesCount - step;
+                        if (++CardEventFinishCount == SeriesCardIDs.Count)
+                            CardEventFinishTurn = chara.turn;
+                    }
+                }
+                CardEvents.Add(new LogEvent(entry));
+            }
+            AllEvents.Add(new LogEvent(entry));
+        }
+
         public static List<string> PrintCardEventPerf(int scenario)
         {
             lock (Gate)
@@ -684,12 +857,8 @@ namespace EventLoggerPlugin
             {
                 // https://x.com/Alefrain_ht/status/1811300886737797511/photo/3
                 // 回合数不满78的剧本比其他剧本高5%，这部分调整中
-                var p = scenario switch
-                {
-                    6 | 13 => 0.35,
-                    _ => 0.3
-                };
-                var n = (GameStats.CurrentTurn - InitTurn + 1) - EventConstants.ExcludedTurns.Count(x => x >= InitTurn && x <= GameStats.CurrentTurn);
+                var p = ScenarioRuleTable.Get(scenario).CardEventProbability;
+                var n = ScenarioRuleTable.CountAvailableTurns(scenario, InitTurn, GameStats.CurrentTurn);
                 //(p(x<=k-1) + p(x<=k)) / 2
                 var bn = Binomial.CDF(p, n, CardEventCount);
                 var bn_1 = Binomial.CDF(p, n, CardEventCount - 1);
@@ -705,7 +874,7 @@ namespace EventLoggerPlugin
                     else
                     {
                         // 从第1回合开始记录则可以计算连续事件走完率
-                        var TurnRemaining = 78 - GameStats.CurrentTurn - EventConstants.ExcludedTurns.Count(x => x > GameStats.CurrentTurn); // 还剩多少回合，不包括本回合
+                        var TurnRemaining = ScenarioRuleTable.CountAvailableTurns(scenario, GameStats.CurrentTurn + 1, 78); // 还剩多少可触发回合，不包括本回合
                         // p(x>=k) = 1-p(x<=k-1)
                         double pFinish = 0;
                         if (CardEventRemaining <= 0)

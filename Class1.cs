@@ -35,7 +35,7 @@ public sealed class EventLoggerPlugin : IPlugin
             AnalyzerKind.Response,
             [EndpointPattern.Wildcard("/umamusume/single_mode*/check_event")],
             invocation => invocation.Endpoint.Path is "/umamusume/single_mode_pioneer/check_event" or "/umamusume/single_mode_festa/check_event"
-                ? ValueTask.CompletedTask : AnalyzeCheckEvent(invocation.Payload),
+                ? ValueTask.CompletedTask : AnalyzeCheckEvent(invocation.Payload, invocation.Headers.RequestId),
             priority: -1);
         context.Analyzers.Register<SingleModeExecCommandResponse>(
             AnalyzerKind.Response,
@@ -59,6 +59,21 @@ public sealed class EventLoggerPlugin : IPlugin
             invocation => invocation.Endpoint.Path is "/umamusume/single_mode_pioneer/load" or "/umamusume/single_mode_festa/load"
                 ? ValueTask.CompletedTask : AnalyzeLoad(invocation.Payload),
             priority: -1);
+        context.Analyzers.Register<SingleModeFinishResponse>(
+            AnalyzerKind.Response,
+            [EndpointPattern.Wildcard("/umamusume/single_mode*/finish")],
+            invocation => AnalyzeFinish(invocation.Payload),
+            priority: -1);
+        context.Analyzers.Register<SingleModeCheckEventRequest>(
+            AnalyzerKind.Request,
+            [EndpointPattern.Wildcard("/umamusume/single_mode*/check_event")],
+            invocation =>
+            {
+                if (invocation.Payload.single_mode_check_event_request_common is { } choice)
+                    EventLogger.RecordEventChoice(choice, invocation.Headers.RequestId);
+                return ValueTask.CompletedTask;
+            },
+            priority: -1);
         context.Analyzers.Register<SingleModeTeamTeamRaceEndOutResponse>(
             AnalyzerKind.Response,
             [EndpointPattern.Regex("^/umamusume/single_mode_team/team_race_end(?:_out)?$")],
@@ -67,7 +82,7 @@ public sealed class EventLoggerPlugin : IPlugin
         context.Analyzers.Register<SingleModePioneerCheckEventResponse>(
             AnalyzerKind.Response,
             [EndpointPattern.Regex("^/umamusume/single_mode_pioneer/(?:change_short_cut|check_event|check_point|continue|finish_claw_crane|gain_skills|pioneer_complete|pioneer_live|planning|race_entry|race_out)$")],
-            invocation => AnalyzePioneerCheckEvent(invocation.Payload,
+            invocation => AnalyzePioneerCheckEvent(invocation.Payload, invocation.Headers.RequestId,
                 invocation.Endpoint.Path == "/umamusume/single_mode_pioneer/gain_skills"),
             priority: -1);
         context.Analyzers.Register<SingleModePioneerExecCommandResponse>(
@@ -99,7 +114,7 @@ public sealed class EventLoggerPlugin : IPlugin
         context.Analyzers.Register<SingleModeFestaCheckEventResponse>(
             AnalyzerKind.Response,
             [EndpointPattern.Regex("^/umamusume/single_mode_festa/(?:change_short_cut|check_event|check_point|continue|finish_claw_crane|gain_skills|attach_advice|festa_live|race_entry|race_out)$")],
-            invocation => AnalyzeFestaCheckEvent(invocation.Payload,
+            invocation => AnalyzeFestaCheckEvent(invocation.Payload, invocation.Headers.RequestId,
                 invocation.Endpoint.Path == "/umamusume/single_mode_festa/gain_skills"),
             priority: -1);
         context.Analyzers.Register<SingleModeFestaExecCommandResponse>(
@@ -195,12 +210,12 @@ public sealed class EventLoggerPlugin : IPlugin
         return ValueTask.CompletedTask;
     }
 
-    ValueTask AnalyzeCheckEvent(SingleModeCheckEventResponse response)
+    ValueTask AnalyzeCheckEvent(SingleModeCheckEventResponse response, Guid requestId)
         => AnalyzeResponse(new(
             response.data?.chara_info,
             response.data?.unchecked_event_array,
             response.data?.select_index_info_array,
-            response.data?.home_info));
+            response.data?.home_info), requestId: requestId);
 
     ValueTask AnalyzeExecCommand(SingleModeExecCommandResponse response, Guid requestId)
         => AnalyzeResponse(
@@ -225,6 +240,14 @@ public sealed class EventLoggerPlugin : IPlugin
                 raceHistory: common.race_history);
     }
 
+    ValueTask AnalyzeFinish(SingleModeFinishResponse response)
+    {
+        var chara = response.data?.single_mode_finish_common?.chara_info;
+        if (chara != null)
+            EventLogger.NoteRunFinished(chara.single_mode_chara_id, chara.scenario_id, chara.turn);
+        return ValueTask.CompletedTask;
+    }
+
     ValueTask AnalyzeRaceEnd(SingleModeRaceEndResponse response)
         => AnalyzeResponse(default, raceHistory: response.data?.race_history);
 
@@ -234,13 +257,13 @@ public sealed class EventLoggerPlugin : IPlugin
             response.data?.unchecked_event_array,
             null));
 
-    ValueTask AnalyzePioneerCheckEvent(SingleModePioneerCheckEventResponse response, bool isGainSkills)
+    ValueTask AnalyzePioneerCheckEvent(SingleModePioneerCheckEventResponse response, Guid requestId, bool isGainSkills)
         => AnalyzeResponse(new(
                 response.data?.chara_info,
                 isGainSkills && response.data is not null ? [] : response.data?.unchecked_event_array,
                 response.data?.select_index_info_array,
                 response.data?.home_info),
-            pioneerDataSet: response.data?.pioneer_data_set);
+            pioneerDataSet: response.data?.pioneer_data_set, requestId: requestId);
 
     ValueTask AnalyzePioneerExecCommand(SingleModePioneerExecCommandResponse response, Guid requestId)
         => AnalyzeResponse(new(
@@ -273,11 +296,11 @@ public sealed class EventLoggerPlugin : IPlugin
                 pioneerDataSet: response.data?.pioneer_data_set);
     }
 
-    ValueTask AnalyzeFestaCheckEvent(SingleModeFestaCheckEventResponse response, bool isGainSkills)
-        => AnalyzeResponse(new(response.data.chara_info,
-                isGainSkills ? [] : response.data.unchecked_event_array,
-                response.data.select_index_info_array, response.data.home_info),
-            festaDataSet: response.data.festa_data_set);
+    ValueTask AnalyzeFestaCheckEvent(SingleModeFestaCheckEventResponse response, Guid requestId, bool isGainSkills)
+        => AnalyzeResponse(new(response.data?.chara_info,
+                isGainSkills && response.data is not null ? [] : response.data?.unchecked_event_array,
+                response.data?.select_index_info_array, response.data?.home_info),
+            festaDataSet: response.data?.festa_data_set, requestId: requestId);
 
     // 学技能响应重发选训练状态且 skill_point 已扣减；commandResult 为 null 时 AnalyzeResponse
     // 不会走 Start 的基线复位，由 Update 差分把扣减累计进 skillPtSpent。
@@ -314,13 +337,11 @@ public sealed class EventLoggerPlugin : IPlugin
                            ReferenceEquals(Interlocked.CompareExchange(ref pendingTraining, null, pending), pending)
             ? pending.Turn
             : -1;
-        if (commandResult is not null && !sessionReset)
-        {
-            AnalyzeCommandResult(commandResult, trainingTurn);
-        }
-
         if (commandResult is not null)
         {
+            if (!sessionReset)
+                AnalyzeCommandResult(commandResult, trainingTurn, snapshot.CharaInfo?.scenario_id == (int)ScenarioType.Festa);
+
             if (EventLogger.Current.IsCapturingVital)
                 EventLogger.UpdateWhileCapturing(snapshot);
             else
@@ -329,7 +350,7 @@ public sealed class EventLoggerPlugin : IPlugin
 
         if (snapshot.UncheckedEvents is not null)
         {
-            EventLogger.Update(snapshot);
+            EventLogger.Update(snapshot, requestId);
             EnsureScenarioTurn(snapshot);
             EventLogger.RecordScenarioEvents(snapshot.UncheckedEvents);
         }
@@ -345,13 +366,18 @@ public sealed class EventLoggerPlugin : IPlugin
         return ValueTask.CompletedTask;
     }
 
-    static void AnalyzeCommandResult(SingleModeCommandResult commandResult, int trainingTurn)
+    static void AnalyzeCommandResult(SingleModeCommandResult commandResult, int trainingTurn, bool isFesta)
     {
-        if (commandResult.result_state != 1)
+        if (commandResult.result_state == 1)
+            EventLoggerDisplay.Notify("训练失败！", UiSeverity.Warning);
+
+        // 响应可能已经进入下一回合，结果只归入匹配请求的回合。
+        if (trainingTurn < 0)
             return;
 
-        EventLoggerDisplay.Notify("训练失败！", UiSeverity.Warning);
-        if (trainingTurn >= 0)
+        if (isFesta)
+            EventLogger.RecordFestaCommand(trainingTurn, commandResult);
+        else if (commandResult.result_state == 1)
             EventLogger.MarkTrainingFailed(trainingTurn);
     }
 
