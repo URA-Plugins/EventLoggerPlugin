@@ -5,7 +5,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>2026.12.29</Version>
+		<Version>2026.12.30</Version>
 		<!-- 自动把本插件的 NuGet 运行时依赖闭包拷到输出。 -->
 		<CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
 
@@ -14,7 +14,7 @@
 		<PluginDisplayName>记录事件信息&amp;干劲等</PluginDisplayName>
 		<PluginAuthor>xulai1001</PluginAuthor>
 		<PluginDescription>记录掉干劲的次数，事件加的属性，走完率等</PluginDescription>
-		<PluginChangelog>适配 Festa 训练、事件、比赛与学技能统计，嵌入附加区域并排除友人连续事件。按 RequestId 关联训练结果，分开统计普通训练与演目稽古。继承属性按单次数值三档着色。按育成 ID 记录连续事件和提前结束，按剧本估算完成概率。连续事件明细只留内存快照，不再写 card_event.json，经 CurrentRun/LastRun/GetCardEventRun 供同组插件读取。每次继承记录原始五维与剩余技能点增量（继承出现帧取基线、结算帧求差，缺基线为 null），快照新增 InheritStatusPt 供 SendGameStatusPlugin 写入 inheritStatusPt；原继承总属性增量与显示不变。</PluginChangelog>
+		<PluginChangelog>适配 Festa 训练、事件、比赛与学技能统计，嵌入附加区域并排除友人连续事件。按 RequestId 关联训练结果，分开统计普通训练与演目稽古。继承属性按单次数值三档着色。按育成 ID 记录连续事件和提前结束，按剧本估算完成概率。连续事件明细只留内存快照，不再写 card_event.json，经 CurrentRun/LastRun/GetCardEventRun 供同组插件读取。每次继承记录五维与剩余技能点增量（继承出现帧取基线、结算帧求差，缺基线为 null；五维把协议表示值还原为真实值再作差，超过 1200 的部分不再减半），快照新增 InheritStatusPt 供 SendGameStatusPlugin 写入 inheritStatusPt；原继承总属性增量与显示不变。</PluginChangelog>
 		<PluginRepositoryUrl>https://github.com/URA-Plugins/EventLoggerPlugin</PluginRepositoryUrl>
 		<PluginDependencies>LegendScenarioAnalyzer,RamenScenarioAnalyzer,PioneerScenarioAnalyzer,FestaScenarioAnalyzer</PluginDependencies>
 	</PropertyGroup>

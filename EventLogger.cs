@@ -11,6 +11,7 @@ namespace EventLoggerPlugin
         SingleModeSelectIndexInfo[]? SelectIndexInfo,
         SingleModeHomeInfo? HomeInfo = null);
 
+    /// <summary>一次继承的增量。Stats 是修正后的总属性增量；StatusPt 是还原为真实值后的五维增量与原始 PT 增量。</summary>
     internal readonly record struct InheritGain(int Stats, int SkillPoints, int[] Limit, int[]? StatusPt);
 
     sealed class LogValue
@@ -160,8 +161,8 @@ namespace EventLoggerPlugin
         static List<InheritGain> InheritGains = [];   // 两次继承的属性和技能点
         static int[] LastLimit = new int[5];   // 上一帧观测到的五维上限（协议原值），只留一帧
         static int[]? PendingInheritLimit;    // 继承事件出现那一帧之前的五维上限，结算后清空
-        static int[] LastStatusPt = new int[6];   // 上一帧观测到的原始五维与剩余技能点，只留一帧
-        static int[]? PendingInheritStatusPt;    // 继承事件出现那一帧之前的原始五维与技能点，结算后清空
+        static int[] LastStatusPt = new int[6];   // 上一帧观测到的五维表示值（>1200 部分已减半）与剩余技能点，只留一帧
+        static int[]? PendingInheritStatusPt;    // 继承事件出现那一帧之前的五维表示值与技能点基线，结算后还原为真实值求差并清空
         static Dictionary<int, SkillTips> lastSkillTips = [];   // 上一次的Hint表
         static Dictionary<int, Gallop.SkillData> lastSkill = [];  // 上一次的技能表
         static Dictionary<string, int> lastProper = [];    // 上一次的适性
@@ -565,7 +566,7 @@ namespace EventLoggerPlugin
             // 获得上一个动作或事件的属性并保存
             var currentValue = Capture(snapshot);
             var delta = currentValue - LastValue;
-            // 继承事件待结算：留住上限与原始五维/PT 基线。效果可能在事件帧当帧就生效，也可能下一帧才生效，
+            // 继承事件待结算：留住上限与五维/PT 基线（五维是协议表示值，>1200 部分已减半）。效果可能在事件帧当帧就生效，也可能下一帧才生效，
             // 故取「上一帧」与「本帧」的逐项较小值——上限只增不减，较小值一定是继承前那一档。
             // 必须在下面的事件重发早退之前取，否则重发帧会漏掉基线。
             if (uncheckedEvents is { Length: > 0 } && uncheckedEvents[0].story_id == 400000040)
@@ -634,8 +635,12 @@ namespace EventLoggerPlugin
                         {
                             var now = CaptureStatusPt(chara);
                             statusPtGain = new int[6];
-                            for (var i = 0; i < 6; i++)
-                                statusPtGain[i] = Math.Max(0, now[i] - beforeStatusPt[i]);
+                            // 协议五维是表示值，超过 1200 的部分已减半；继承前后各还原为真实值再作差。
+                            // PT 不参与折算，仍直接作差。
+                            for (var i = 0; i < 5; i++)
+                                statusPtGain[i] = Math.Max(0,
+                                    ScoreUtils.ReviseOver1200(now[i]) - ScoreUtils.ReviseOver1200(beforeStatusPt[i]));
+                            statusPtGain[5] = Math.Max(0, now[5] - beforeStatusPt[5]);
                         }
                         PendingInheritLimit = null;
                         PendingInheritStatusPt = null;
@@ -676,7 +681,7 @@ namespace EventLoggerPlugin
             return result;
         }
 
-        /// <summary>原始五维与剩余技能点（协议原值，不做 1200 以上不减半换算）。</summary>
+        /// <summary>协议五维表示值（超过 1200 的部分已减半）与剩余技能点；结算时五维经 ScoreUtils.ReviseOver1200 还原为真实值。</summary>
         static int[] CaptureStatusPt(SingleModeChara? chara)
         {
             if (chara is null)
@@ -692,7 +697,7 @@ namespace EventLoggerPlugin
             ];
         }
 
-        /// <summary>逐项取较小值，用于从两帧里取继承前的原始五维与技能点基线。</summary>
+        /// <summary>逐项取较小值，用于从两帧里取继承前的五维表示值与技能点基线。</summary>
         static int[] LowerStatusPt(int[] a, int[] b)
         {
             var result = new int[6];
