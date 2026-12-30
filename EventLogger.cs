@@ -1,6 +1,5 @@
 using Gallop;
 using MathNet.Numerics.Distributions;
-using Newtonsoft.Json;
 using System.Collections.Frozen;
 using System.Collections.Immutable;
 
@@ -12,7 +11,8 @@ namespace EventLoggerPlugin
         SingleModeSelectIndexInfo[]? SelectIndexInfo,
         SingleModeHomeInfo? HomeInfo = null);
 
-    internal readonly record struct InheritGain(int Stats, int SkillPoints, int[] Limit);
+    /// <summary>一次继承的增量。Stats 是修正后的总属性增量；StatusPt 是还原为真实值后的五维增量与原始 PT 增量。</summary>
+    internal readonly record struct InheritGain(int Stats, int SkillPoints, int[] Limit, int[]? StatusPt);
 
     sealed class LogValue
     {
@@ -109,34 +109,18 @@ namespace EventLoggerPlugin
         public bool isFinished = false;
     }
 
-    /// <summary>一局连续事件记录（按 single_mode_chara_id 分组）。</summary>
+    /// <summary>
+    /// 一局连续事件记录（按 single_mode_chara_id 分组）。内存态：不再自行落盘，
+    /// 由 SendGameStatusPlugin 打包时按局写入局包 game{id}_events.json。
+    /// </summary>
     public sealed class CardEventLogRun
     {
+        public int schemaVersion = 1;
         public int runId = -1;        // single_mode_chara_id
         public int scenarioId = 0;    // 剧本ID
         public bool finished = false; // 是否养完（由 single_mode/finish 标记）
         public int finishedTurn = -1; // 养完时的回合
         public List<CardEventLogEvent> events = [];
-    }
-
-    /// <summary>card_event.json 顶层结构。</summary>
-    sealed class CardEventLogFile
-    {
-        [JsonProperty(Required = Required.Always)]
-        public int schemaVersion = 2;
-        [JsonProperty(Required = Required.Always)]
-        public List<CardEventLogRun> runs = [];
-
-        public CardEventLogRun GetOrAddRun(int runId, int scenarioId)
-        {
-            var run = runs.FirstOrDefault(r => r.runId == runId);
-            if (run is null)
-            {
-                run = new CardEventLogRun { runId = runId, scenarioId = scenarioId };
-                runs.Add(run);
-            }
-            return run;
-        }
     }
 
     sealed class SkillTipInfo
@@ -150,11 +134,21 @@ namespace EventLoggerPlugin
     {
         static readonly object Gate = new();
         const int MinEventStrength = 25;
-        static string DataDirectory { get; set; } = Path.Combine("PluginData", "EventLoggerPlugin");
 
         static List<LogEvent> CardEvents = []; // 支援卡事件
         static List<LogEvent> AllEvents = []; // 全部事件（除去排除的）
         static List<int> KeyEvents = [];   // 已发生的关键事件story_id（友人首次点击事件、携带支援卡的支援卡事件）
+        static List<CardEventLogEvent> CardEventLog = []; // 本局连续事件明细（内存态，跨插件读取）
+        static int CurrentRunId = -1;      // 本局育成 ID（single_mode_chara_id）
+        static int CurrentRunScenario;     // 本局剧本 ID
+        static bool CurrentRunFinished;    // 本局是否已养完（finish 端点标记）
+        static int CurrentRunFinishedTurn = -1;
+        static CardEventLogRun? currentRun; // 当前局快照（变化时整体替换）
+        static CardEventLogRun? lastRun;    // 上一局封存快照（切局时保留，供打包上一局）
+        /// <summary>当前局的连续事件快照；跨插件（SendGameStatusPlugin）读取，不再自行落盘。</summary>
+        public static CardEventLogRun? CurrentRun => Volatile.Read(ref currentRun);
+        /// <summary>上一局封存的连续事件快照（切局时保留）。</summary>
+        public static CardEventLogRun? LastRun => Volatile.Read(ref lastRun);
         static int CardEventCount;   // 连续事件发生数
         static int CardEventFinishCount; // 连续事件完成数
         static int CardEventFinishTurn;  // 如果连续事件全走完，记录回合数
@@ -167,6 +161,8 @@ namespace EventLoggerPlugin
         static List<InheritGain> InheritGains = [];   // 两次继承的属性和技能点
         static int[] LastLimit = new int[5];   // 上一帧观测到的五维上限（协议原值），只留一帧
         static int[]? PendingInheritLimit;    // 继承事件出现那一帧之前的五维上限，结算后清空
+        static int[] LastStatusPt = new int[6];   // 上一帧观测到的五维表示值（>1200 部分已减半）与剩余技能点，只留一帧
+        static int[]? PendingInheritStatusPt;    // 继承事件出现那一帧之前的五维表示值与技能点基线，结算后还原为真实值求差并清空
         static Dictionary<int, SkillTips> lastSkillTips = [];   // 上一次的Hint表
         static Dictionary<int, Gallop.SkillData> lastSkill = [];  // 上一次的技能表
         static Dictionary<string, int> lastProper = [];    // 上一次的适性
@@ -190,12 +186,6 @@ namespace EventLoggerPlugin
         {
             lock (Gate)
                 return [.. InheritGains];
-        }
-
-        internal static void ConfigureDataDirectory(string value)
-        {
-            lock (Gate)
-                DataDirectory = value;
         }
 
         public static void ResetSession(EventLoggerSnapshot snapshot, bool isFullGame)
@@ -417,6 +407,7 @@ namespace EventLoggerPlugin
                 SuccessEventSuccessCount,
                 [.. InheritGains.Select(gain => gain.Stats)],
                 [.. InheritGains.Select(gain => gain.Limit.ToImmutableArray())],
+                [.. InheritGains.Select(gain => gain.StatusPt)],
                 [.. raceHistory],
                 vitalSpent,
                 LastVital,
@@ -463,6 +454,15 @@ namespace EventLoggerPlugin
         // 这个方法在重复发送第一回合时会被反复调用，需要可重入
         static void InitLocked(SingleModeChara? chara)
         {
+            // 切局：先把上一局的连续事件快照留作 LastRun，供 SendGameStatusPlugin 打包上一局。
+            if (CurrentRunId > 0 && CurrentRunId != chara.single_mode_chara_id &&
+                Volatile.Read(ref currentRun) is { } previous)
+                Volatile.Write(ref lastRun, previous);
+            CurrentRunId = chara.single_mode_chara_id;
+            CurrentRunScenario = chara.scenario_id;
+            CurrentRunFinished = false;
+            CurrentRunFinishedTurn = -1;
+            CardEventLog = [];
             CardEvents = [];
             AllEvents = [];
             KeyEvents = [];
@@ -493,7 +493,10 @@ namespace EventLoggerPlugin
             LastValue = new LogValue();
             LastLimit = chara is null ? new int[5] : CaptureLimit(chara);
             PendingInheritLimit = null;
+            LastStatusPt = CaptureStatusPt(chara);
+            PendingInheritStatusPt = null;
             LastVital = 0;
+            PublishRunLocked();
         }
 
         // 开始记录属性变化
@@ -502,6 +505,7 @@ namespace EventLoggerPlugin
             lock (Gate)
             {
                 LastValue = Capture(snapshot);
+                LastStatusPt = CaptureStatusPt(snapshot.CharaInfo);
                 LastEvent = new LogEvent();
                 IsStart = true;
                 PublishLocked();
@@ -562,12 +566,16 @@ namespace EventLoggerPlugin
             // 获得上一个动作或事件的属性并保存
             var currentValue = Capture(snapshot);
             var delta = currentValue - LastValue;
-            // 继承事件待结算：留住上限基线。效果可能在事件帧当帧就生效，也可能下一帧才生效，
+            // 继承事件待结算：留住上限与五维/PT 基线（五维是协议表示值，>1200 部分已减半）。效果可能在事件帧当帧就生效，也可能下一帧才生效，
             // 故取「上一帧」与「本帧」的逐项较小值——上限只增不减，较小值一定是继承前那一档。
             // 必须在下面的事件重发早退之前取，否则重发帧会漏掉基线。
-            if (PendingInheritLimit is null && uncheckedEvents is { Length: > 0 } &&
-                uncheckedEvents[0].story_id == 400000040)
-                PendingInheritLimit = LowerLimit(LastLimit, CaptureLimit(chara));
+            if (uncheckedEvents is { Length: > 0 } && uncheckedEvents[0].story_id == 400000040)
+            {
+                if (PendingInheritLimit is null)
+                    PendingInheritLimit = LowerLimit(LastLimit, CaptureLimit(chara));
+                if (PendingInheritStatusPt is null)
+                    PendingInheritStatusPt = LowerStatusPt(LastStatusPt, CaptureStatusPt(chara));
+            }
             // 选项尚未生效，或同一事件与状态重发时，等待事件推进后再结算。
             if ((lastEvent.PendingChoice is not null || delta.IsEmpty) &&
                 lastEvent.Turn == chara.turn && uncheckedEvents is { Length: > 0 } &&
@@ -622,8 +630,21 @@ namespace EventLoggerPlugin
                         }
                         else
                             limitGain = [];    // 基线没拿到，留空而不是填 0
+                        int[]? statusPtGain = null;
+                        if (PendingInheritStatusPt is { } beforeStatusPt)
+                        {
+                            var now = CaptureStatusPt(chara);
+                            statusPtGain = new int[6];
+                            // 协议五维是表示值，超过 1200 的部分已减半；继承前后各还原为真实值再作差。
+                            // PT 不参与折算，仍直接作差。
+                            for (var i = 0; i < 5; i++)
+                                statusPtGain[i] = Math.Max(0,
+                                    ScoreUtils.ReviseOver1200(now[i]) - ScoreUtils.ReviseOver1200(beforeStatusPt[i]));
+                            statusPtGain[5] = Math.Max(0, now[5] - beforeStatusPt[5]);
+                        }
                         PendingInheritLimit = null;
-                        InheritGains.Add(new(lastEvent.Stats, lastEvent.Pt, limitGain));
+                        PendingInheritStatusPt = null;
+                        InheritGains.Add(new(lastEvent.Stats, lastEvent.Pt, limitGain, statusPtGain));
                     }
                 } // if excludedevents
                 var next = uncheckedEvents.FirstOrDefault();
@@ -637,6 +658,7 @@ namespace EventLoggerPlugin
             // 保存当前回合数和story_id到lastEvent，用于下次调用
             LastValue = currentValue;
             LastLimit = CaptureLimit(chara);
+            LastStatusPt = CaptureStatusPt(chara);
             lastEvent.Turn = chara.turn;
         }
 
@@ -655,6 +677,31 @@ namespace EventLoggerPlugin
         {
             var result = new int[5];
             for (var i = 0; i < 5; i++)
+                result[i] = Math.Min(a[i], b[i]);
+            return result;
+        }
+
+        /// <summary>协议五维表示值（超过 1200 的部分已减半）与剩余技能点；结算时五维经 ScoreUtils.ReviseOver1200 还原为真实值。</summary>
+        static int[] CaptureStatusPt(SingleModeChara? chara)
+        {
+            if (chara is null)
+                return new int[6];
+            return
+            [
+                chara.speed,
+                chara.stamina,
+                chara.power,
+                chara.guts,
+                chara.wiz,
+                chara.skill_point
+            ];
+        }
+
+        /// <summary>逐项取较小值，用于从两帧里取继承前的五维表示值与技能点基线。</summary>
+        static int[] LowerStatusPt(int[] a, int[] b)
+        {
+            var result = new int[6];
+            for (var i = 0; i < 6; i++)
                 result[i] = Math.Min(a[i], b[i]);
             return result;
         }
@@ -696,56 +743,52 @@ namespace EventLoggerPlugin
             return newTips;
         }
 
-        static void WriteLog(int scenarioId, int runId, CardEventLogEvent entry)
+        /// <summary>发布当前局的连续事件快照（调用方须持有 <see cref="Gate"/>）。</summary>
+        static void PublishRunLocked()
+            => Volatile.Write(ref currentRun, new CardEventLogRun
+            {
+                runId = CurrentRunId,
+                scenarioId = CurrentRunScenario,
+                finished = CurrentRunFinished,
+                finishedTurn = CurrentRunFinishedTurn,
+                events = [.. CardEventLog],
+            });
+
+        /// <summary>记录一条连续事件到内存快照（不再写盘，随局包归档）。</summary>
+        static void RecordCardEvent(CardEventLogEvent entry)
         {
-            var file = LoadLogFile();
-            var run = file.GetOrAddRun(runId, scenarioId);
-            // 读档或进程重启后，内存中的事件去重记录已清空。
-            if (run.events.Any(e => e.cardId == entry.cardId && e.step == entry.step))
+            // 同一局同一卡片的同一段只记一次。
+            if (CardEventLog.Any(e => e.cardId == entry.cardId && e.step == entry.step))
                 return;
-            run.events.Add(entry);
-            SaveLogFile(file);
+            CardEventLog.Add(entry);
+            PublishRunLocked();
         }
 
-        /// <summary>按育成 ID 读取一份独立的连续事件快照，未记录该局时返回 null。</summary>
+        /// <summary>按育成 ID 返回当前局或上一局的连续事件内存快照，未记录该局时返回 null。</summary>
         public static CardEventLogRun? GetCardEventRun(int runId)
         {
             lock (Gate)
-                return LoadLogFile().runs.FirstOrDefault(r => r.runId == runId);
+            {
+                if (Volatile.Read(ref currentRun) is { } cur && cur.runId == runId)
+                    return cur;
+                if (Volatile.Read(ref lastRun) is { } last && last.runId == runId)
+                    return last;
+                return null;
+            }
         }
 
-        /// <summary>标记某局已养完（finish 端点调用）。</summary>
+        /// <summary>标记某局已养完（finish 端点调用）。只更新内存快照，不写文件。</summary>
         public static void NoteRunFinished(int runId, int scenarioId, int turn)
         {
             lock (Gate)
             {
-                var file = LoadLogFile();
-                var run = file.GetOrAddRun(runId, scenarioId);
-                if (run.finished && run.finishedTurn == turn)
+                if (runId <= 0 || runId != CurrentRunId)
                     return;
-                run.finished = true;
-                run.finishedTurn = turn;
-                SaveLogFile(file);
+                CurrentRunScenario = scenarioId;
+                CurrentRunFinished = true;
+                CurrentRunFinishedTurn = turn;
+                PublishRunLocked();
             }
-        }
-
-        static string LogFilePath => Path.Combine(DataDirectory, "card_event.json");
-
-        static CardEventLogFile LoadLogFile()
-        {
-            if (!File.Exists(LogFilePath))
-                return new();
-            var file = JsonConvert.DeserializeObject<CardEventLogFile>(File.ReadAllText(LogFilePath));
-            return file is { schemaVersion: 2 } ? file
-                : throw new InvalidDataException($"无法读取 {LogFilePath}，需要版本 2 的连续事件记录。");
-        }
-
-        static void SaveLogFile(CardEventLogFile file)
-        {
-            Directory.CreateDirectory(DataDirectory);
-            var temp = LogFilePath + ".tmp";
-            File.WriteAllText(temp, JsonConvert.SerializeObject(file, Formatting.Indented));
-            File.Move(temp, LogFilePath, overwrite: true);
         }
 
         /// <summary>
@@ -829,7 +872,7 @@ namespace EventLoggerPlugin
                 if (SeriesCardIDs.Contains(cardId))
                 {
                     var finished = step == seriesCount || IsEventBreaking(entry, requestId);
-                    WriteLog(chara.scenario_id, chara.single_mode_chara_id, new CardEventLogEvent
+                    RecordCardEvent(new CardEventLogEvent
                     {
                         turn = chara.turn,
                         eventType = 8,
